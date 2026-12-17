@@ -352,6 +352,31 @@ printf 'not json' > "$MW_CC_SESSIONS_DIR/7002.json"
 fallback="$(jq -s '.' "$MW_SESSIONS_DIR"/st-1.json "$MW_SESSIONS_DIR"/st-2.json | mw_add_native_names)"
 ok "fallback path: corrupt sibling file does not drop the busy status" '[ "$(printf "%s" "$fallback" | jq -r ".[] | select(.session_id==\"st-1\") | .native_status")" = busy ]'
 
+echo "== purge: stale heartbeat but live claude process is kept =="
+myhost="${HOSTNAME:-}"; myhost="${myhost%%.*}"; [ -n "$myhost" ] || myhost="$(hostname -s)"
+sleep 30 & live_pid=$!
+old_hb=$(( $(date -u +%s) - 3600 ))   # idle for an hour: stale by heartbeat
+mk_entry() {  # sid ppid host hb
+  jq -n --arg s "$1" --argjson p "$2" --arg h "$3" --argjson hb "$4" \
+    '{session_id:$s,repo_key:"/repo/alive",host:$h,ppid:$p,last_heartbeat_epoch:$hb}' > "$MW_SESSIONS_DIR/$1.json"
+}
+mk_entry al-live "$live_pid" "$myhost" "$old_hb"
+printf '{"pid":%s,"sessionId":"al-live"}' "$live_pid" > "$MW_CC_SESSIONS_DIR/$live_pid.json"
+mk_entry al-dead 999999 "$myhost" "$old_hb"
+printf '{"pid":999999,"sessionId":"al-dead"}' > "$MW_CC_SESSIONS_DIR/999999.json"
+mk_entry al-recycled "$live_pid" "$myhost" "$old_hb"      # same pid, CC file names another session
+mk_entry al-remote "$live_pid" "other-host" "$old_hb"     # pid means nothing on another host
+mk_entry al-ancient "$live_pid" "$myhost" 1               # older than MW_ALIVE_MAX_SEC
+mw_purge_stale
+ok "idle session with live claude process kept"  '[ -e "$MW_SESSIONS_DIR/al-live.json" ]'
+ok "dead process: purged"                        '[ ! -e "$MW_SESSIONS_DIR/al-dead.json" ]'
+ok "recycled pid (sessionId mismatch): purged"   '[ ! -e "$MW_SESSIONS_DIR/al-recycled.json" ]'
+ok "other host: purged by heartbeat as before"   '[ ! -e "$MW_SESSIONS_DIR/al-remote.json" ]'
+ok "past MW_ALIVE_MAX_SEC: purged"               '[ ! -e "$MW_SESSIONS_DIR/al-ancient.json" ]'
+kill "$live_pid" 2>/dev/null; wait "$live_pid" 2>/dev/null
+mw_purge_stale
+ok "once the process exits it is purged"         '[ ! -e "$MW_SESSIONS_DIR/al-live.json" ]'
+
 echo "----------------------------------------"
 echo "$pass passed, $fail failed"
 rm -rf "$TMP"

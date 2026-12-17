@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Idle sessions (waiting for the user) and sessions inside a long tool call were purged as stale after 600 s, so new sessions missed the collision, watchers got a false "ended" ping and lost their subscription; a stale entry is now kept while its claude process is alive on this host and `~/.claude/sessions/<ppid>.json` names the same sessionId (capped by `MW_ALIVE_MAX_SEC`, 24 h).
+
 ### Changed
 - README: keep `MW_SUMMARY_API_KEY` in the shell environment instead of `env` in `~/.claude/settings.json`.
 
