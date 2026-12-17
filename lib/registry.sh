@@ -399,7 +399,10 @@ mw_drain_inbox() {
   while IFS= read -r f; do [ -n "$f" ] && sorted+=("$f"); done \
     < <(printf '%s\n' "${files[@]}" | sort)
   for f in "${sorted[@]}"; do
-    line="$(jq -r '"  ✉ from \(.from[0:8]) at \(.ts) (cwd \(.from_cwd)):\n      \(.text)"' "$f" 2>/dev/null)" || { rm -f "$f"; continue; }
+    # Fields are flattened to one line: a message must not be able to fake extra
+    # context lines (headers, other senders) in the recipient's prompt.
+    line="$(jq -r 'def flat: tostring | gsub("[[:cntrl:]]+"; " ");
+      "  ✉ from \(.from | flat | .[0:8]) at \(.ts | flat) (cwd \(.from_cwd | flat)):\n      \(.text | flat)"' "$f" 2>/dev/null)" || { rm -f "$f"; continue; }
     [ -z "$line" ] && { rm -f "$f"; continue; }
     block="${block}${line}
 "
