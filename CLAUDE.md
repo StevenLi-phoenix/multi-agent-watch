@@ -74,6 +74,9 @@ known_others_at, summary, summary_at, watchers[]`.
 - **Atomic writes.** All session-file writes go through `mw_atomic_write` (temp +
   `mv`). Never `jq … > "$file"` directly — a concurrent reader/purger could see a
   truncated file.
+- **Locked read-modify-write.** Every function that reads a session entry and writes
+  it back runs under `mw_with_session_lock <sid>` (`locks/rmw-<sid>`); atomic rename
+  alone still lets two writers drop each other's fields.
 - **Merge, don't rebuild.** `mw_write_session` does `. + {…}` onto the existing
   entry so fields set elsewhere (`summary`, `watchers`, `known_others_*`, future
   ones) survive heartbeat rewrites. Rebuilding from `jq -n` silently drops them —

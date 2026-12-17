@@ -352,6 +352,19 @@ printf 'not json' > "$MW_CC_SESSIONS_DIR/7002.json"
 fallback="$(jq -s '.' "$MW_SESSIONS_DIR"/st-1.json "$MW_SESSIONS_DIR"/st-2.json | mw_add_native_names)"
 ok "fallback path: corrupt sibling file does not drop the busy status" '[ "$(printf "%s" "$fallback" | jq -r ".[] | select(.session_id==\"st-1\") | .native_status")" = busy ]'
 
+echo "== no lost updates: heartbeats racing subscriptions on the same entry =="
+mw_write_session "lu-target" "/repo/lu" "" startup
+( i=0; while [ "$i" -lt 60 ]; do mw_write_session "lu-target" "/repo/lu" "" monitor; i=$((i+1)); done ) &
+w=0
+while [ "$w" -lt 30 ]; do mw_write_session "lu-w$w" "/repo/lu" "" startup; mw_add_watch "lu-w$w" "lu-target"; w=$((w+1)); done
+wait
+ok "all 30 concurrent subscriptions survive the heartbeat rewrites" '[ "$(jq ".watchers | length" "$MW_SESSIONS_DIR/lu-target.json")" = 30 ]'
+ok "no rmw lock left behind" 'shopt -s nullglob; l=("$MW_LOCKS_DIR"/rmw-*); [ ${#l[@]} -eq 0 ]'
+mkdir "$MW_LOCKS_DIR/rmw-lu-target"   # orphaned lock from a killed writer
+mw_set_summary "lu-target" "after orphan"
+ok "orphaned lock is broken, write still lands" '[ "$(mw_summary_value lu-target)" = "after orphan" ]'
+mw_unlock_session "lu-target"
+
 echo "----------------------------------------"
 echo "$pass passed, $fail failed"
 rm -rf "$TMP"

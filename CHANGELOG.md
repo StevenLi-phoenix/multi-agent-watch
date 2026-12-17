@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+- Concurrent read-modify-writes of one session entry lost updates (a heartbeat merge dropped a watcher another session had just added: 22–27 of 30 kept in a stress run); writes to `sessions/<sid>.json` now take a per-session `mkdir` lock (`locks/rmw-<sid>`, broken after ~2 s if orphaned).
+
 ### Changed
 - README: keep `MW_SUMMARY_API_KEY` in the shell environment instead of `env` in `~/.claude/settings.json`.
 
