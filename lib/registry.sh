@@ -51,6 +51,34 @@ mw_tick() {
   MW_TICK_ISO="${t#* }"
 }
 
+# Per-session lock around read-modify-write of sessions/<sid>.json. Rename makes
+# each write atomic, but two writers that both read the old entry still lose one
+# update (a heartbeat merge dropping a watcher another session just added). mkdir
+# is atomic, so it serializes them. Best effort: a hook never waits more than
+# ~2 s; past that the lock is assumed orphaned (holder killed) and broken.
+mw_lock_session() {
+  local d="$MW_LOCKS_DIR/rmw-$1" i=0
+  while ! mkdir "$d" 2>/dev/null; do
+    [ -d "$MW_LOCKS_DIR" ] || mkdir -p "$MW_LOCKS_DIR" 2>/dev/null || return 0
+    i=$((i+1))
+    if [ "$i" -ge 200 ]; then
+      mw_log "lock wait timed out, breaking orphaned lock: $d"
+      rmdir "$d" 2>/dev/null; mkdir "$d" 2>/dev/null
+      return 0
+    fi
+    sleep 0.01
+  done
+}
+mw_unlock_session() { rmdir "$MW_LOCKS_DIR/rmw-$1" 2>/dev/null || true; }
+# mw_with_session_lock <sid> <cmd> [args…]: run cmd under sid's lock, keep its rc.
+mw_with_session_lock() {
+  local sid="$1" rc; shift
+  mw_lock_session "$sid"
+  "$@"; rc=$?
+  mw_unlock_session "$sid"
+  return "$rc"
+}
+
 # Atomically replace $1 with content read from stdin (write tmp + rename).
 # Rename is atomic within a filesystem, so a concurrent reader/purger never
 # observes a half-written file.
@@ -200,7 +228,8 @@ mw_active_for_repo() {
 }
 
 # $5 (optional) is the repo key when the caller already computed it (saves a git fork).
-mw_write_session() {
+mw_write_session() { mw_with_session_lock "$1" _mw_write_session "$@"; }
+_mw_write_session() {
   local session_id="$1" cwd="$2" transcript="$3" source="$4" repo_key="${5:-}"
   local file now now_epoch host user out tmp
   local -a jqargs
@@ -245,7 +274,8 @@ mw_write_session() {
 }
 
 # Update only the known_others_csv / known_others_at fields, preserving the rest.
-mw_set_known_others() {
+mw_set_known_others() { mw_with_session_lock "$1" _mw_set_known_others "$@"; }
+_mw_set_known_others() {
   local session_id="$1" csv="$2"
   local file="$MW_SESSIONS_DIR/$session_id.json"
   [ -f "$file" ] || return 0
@@ -262,7 +292,9 @@ mw_remove_session() {
   local sid="$1"
   mw_notify_watchers "$sid" "ended" "session closed — its files may be mid-change"
   mw_unwatch_all "$sid"   # this session is no longer watching anyone
+  mw_lock_session "$sid"
   rm -f "$MW_SESSIONS_DIR/$sid.json" "$MW_SUMMARIES_DIR/$sid.json"
+  mw_unlock_session "$sid"
 }
 
 # ---------------------------------------------------------------------------
@@ -433,7 +465,8 @@ mw_summary_at_epoch() {
     || date -u -d "$iso" '+%s' 2>/dev/null || printf ''
 }
 
-mw_set_summary() {
+mw_set_summary() { mw_with_session_lock "$1" _mw_set_summary "$@"; }
+_mw_set_summary() {
   local sid="$1" text="$2" file="$MW_SESSIONS_DIR/$1.json"
   [ -f "$file" ] || return 0
   jq --arg s "$text" --arg now "$(mw_now)" \
@@ -593,7 +626,8 @@ mw_watchers() {
 }
 
 # Subscribe watcher -> target. rc 1 if target missing or self-watch.
-mw_add_watch() {
+mw_add_watch() { mw_with_session_lock "$2" _mw_add_watch "$@"; }
+_mw_add_watch() {
   local watcher="$1" target="$2" file="$MW_SESSIONS_DIR/$2.json"
   [ "$watcher" = "$target" ] && return 1
   [ -f "$file" ] || return 1
@@ -602,7 +636,8 @@ mw_add_watch() {
 }
 
 # Unsubscribe watcher from a single target.
-mw_remove_watch() {
+mw_remove_watch() { mw_with_session_lock "$2" _mw_remove_watch "$@"; }
+_mw_remove_watch() {
   local watcher="$1" target="$2" file="$MW_SESSIONS_DIR/$2.json"
   [ -f "$file" ] || return 0
   jq --arg w "$watcher" '.watchers = ((.watchers // []) - [$w])' "$file" 2>/dev/null \
@@ -615,7 +650,7 @@ mw_unwatch_all() {
   shopt -s nullglob
   for f in "$MW_SESSIONS_DIR"/*.json; do
     if jq -e --arg w "$watcher" '((.watchers // []) | index($w)) != null' "$f" >/dev/null 2>&1; then
-      jq --arg w "$watcher" '.watchers = ((.watchers // []) - [$w])' "$f" 2>/dev/null | mw_atomic_write "$f"
+      mw_remove_watch "$watcher" "$(basename "$f" .json)"
     fi
   done
   shopt -u nullglob
