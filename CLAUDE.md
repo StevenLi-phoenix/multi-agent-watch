@@ -80,6 +80,9 @@ known_others_at, summary, summary_at, watchers[]`.
   this was the v0.2.1 bug.
 - **Purge is conservative.** `mw_purge_stale` deletes an unparseable file only if
   it's also OLD on disk (mtime), never a fresh mid-write one.
+  A heartbeat-stale entry is kept while `mw_session_alive` proves its claude
+  process (ppid, same host, matching sessionId in `$MW_CC_SESSIONS_DIR/<ppid>.json`)
+  is alive, up to `MW_ALIVE_MAX_SEC`; idle sessions send no heartbeat.
 - **Summaries are generated on read only.** The only caller is `/mw-status` →
   `mw_refresh_summaries` (parallel, one `mw_generate_summary` per session). Do not
   add a Stop/monitor trigger. The per-Stop `claude -p` burned tokens on every
