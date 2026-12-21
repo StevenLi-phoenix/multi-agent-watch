@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+## [0.5.2] - 2026-12-21 — Monitor hook 5x faster
+
+### Changed
+- `monitor.sh` (every prompt and tool call): one jq for the input with the repo lookup beside it, one jq over all session files (`mw_scan`), one jq for the roster delta. Quiet fire 231 ms → 40 ms on a loaded machine; output unchanged.
+  Files: hooks/monitor.sh, lib/registry.sh
+- Fires slower than 100 ms log `slow monitor event=… Nms`.
+
 ### Changed
 - README: keep `MW_SUMMARY_API_KEY` in the shell environment instead of `env` in `~/.claude/settings.json`.
 

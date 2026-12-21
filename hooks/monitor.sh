@@ -16,27 +16,38 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 source "$SCRIPT_DIR/../lib/registry.sh" || exit 0
 mw_init
 
-input="$(cat)"
-session_id="$(printf '%s' "$input" | jq -r '.session_id // ""' 2>/dev/null)"
-cwd="$(printf '%s' "$input" | jq -r '.cwd // ""' 2>/dev/null)"
-transcript_path="$(printf '%s' "$input" | jq -r '.transcript_path // ""' 2>/dev/null)"
-event_name="$(printf '%s' "$input" | jq -r '.hook_event_name // "UserPromptSubmit"' 2>/dev/null)"
+# Claude Code waits for this hook before every prompt, so forks are the budget (each costs ~10 ms
+# on a loaded machine). The quiet path is: one jq for the input with the repo lookup running beside
+# it, one jq + mv for the registry (mw_scan). Do not add a fork to it.
+exec 3< <(mw_repo_key "$PWD" </dev/null)   # hooks start in the session's cwd; checked below
+
+session_id=""; cwd=""; transcript_path=""; event_name=""; t0=0
+eval "$(jq -r 'now as $t | @sh "session_id=\(.session_id // "") cwd=\(.cwd // "") transcript_path=\(.transcript_path // "") event_name=\(.hook_event_name // "UserPromptSubmit") t0=\($t) MW_TICK_EPOCH=\($t | floor) MW_TICK_ISO=\($t | floor | todate)"' 2>/dev/null)"
 
 [ -z "$session_id" ] && exit 0
 [ -z "$cwd" ] && cwd="$(pwd)"
+if [ "$cwd" = "$PWD" ]; then repo_key=""; IFS= read -r -d '' repo_key <&3; repo_key="${repo_key%$'\n'}"; else repo_key="$(mw_repo_key "$cwd")"; fi
+exec 3<&-
 
-mw_write_session "$session_id" "$cwd" "$transcript_path" "monitor"
-mw_purge_stale  # before scanning, so departed sessions register as "left"
+MW_ELAPSED_MS=0
+if mw_scan "$session_id" "$cwd" "$transcript_path" "monitor" "$repo_key" "$t0"; then
+  baseline_saved=1
+  mw_purge_orphan_inboxes
+else
+  baseline_saved=0
+  mw_write_session "$session_id" "$cwd" "$transcript_path" "monitor" "$repo_key"
+  mw_purge_stale  # before scanning, so departed sessions register as "left"
+  MW_OTHERS_JSON="$(mw_active_for_repo "$repo_key" "$session_id")"
+  MW_CURRENT_CSV="$(printf '%s' "$MW_OTHERS_JSON" | jq -r 'map(.session_id) | sort | join(",")' 2>/dev/null || printf '')"
+  MW_PREV_CSV="$(jq -r '.known_others_csv // ""' "$MW_SESSIONS_DIR/$session_id.json" 2>/dev/null || printf '')"
+fi
+others_json="$MW_OTHERS_JSON"; current_csv="$MW_CURRENT_CSV"; prev_csv="$MW_PREV_CSV"
+[ "$MW_ELAPSED_MS" -ge 100 ] && mw_log "slow monitor event=$event_name ${MW_ELAPSED_MS}ms"
 
 # --- watch pings addressed to us (checked every fire, independent of roster) ---
-msg_block="$(mw_drain_inbox "$session_id")"
-msg_count=0
+msg_block=""; msg_count=0
+[ -d "$MW_MESSAGES_DIR/$session_id" ] && msg_block="$(mw_drain_inbox "$session_id")"
 [ -n "$msg_block" ] && msg_count="$(printf '%s\n' "$msg_block" | grep -c '✉' || printf 0)"
-
-repo_key="$(mw_repo_key "$cwd")"
-others_json="$(mw_active_for_repo "$repo_key" "$session_id")"
-current_csv="$(printf '%s' "$others_json" | jq -r 'map(.session_id) | sort | join(",")' 2>/dev/null || printf '')"
-prev_csv="$(jq -r '.known_others_csv // ""' "$MW_SESSIONS_DIR/$session_id.json" 2>/dev/null || printf '')"
 
 roster_changed=0
 [ "$current_csv" != "$prev_csv" ] && roster_changed=1
@@ -49,64 +60,30 @@ fi
 delta_block=""
 joined_count=0; left_count=0
 if [ "$roster_changed" -eq 1 ]; then
-  # Persist new baseline immediately so later hook fires don't re-emit.
-  mw_set_known_others "$session_id" "$current_csv"
-
-  prev_sorted="$(printf '%s\n' "$prev_csv" | tr ',' '\n' | sort -u | grep -v '^$' || true)"
-  cur_sorted="$(printf '%s\n' "$current_csv" | tr ',' '\n' | sort -u | grep -v '^$' || true)"
-  joined="$(comm -23 <(printf '%s\n' "$cur_sorted") <(printf '%s\n' "$prev_sorted") | grep -v '^$' || true)"
-  left="$(comm -13 <(printf '%s\n' "$cur_sorted") <(printf '%s\n' "$prev_sorted") | grep -v '^$' || true)"
-
-  [ -n "$joined" ] && joined_count="$(printf '%s\n' "$joined" | wc -l | tr -d ' ')"
-  [ -n "$left" ] && left_count="$(printf '%s\n' "$left" | wc -l | tr -d ' ')"
+  # The baseline is persisted before reporting, so later hook fires don't re-emit.
+  [ "$baseline_saved" -eq 1 ] || mw_set_known_others "$session_id" "$current_csv"
 
   named_json="$(printf '%s' "$others_json" | mw_add_native_names 2>/dev/null)" || named_json="$others_json"
-
-  joined_block=""
-  if [ -n "$joined" ]; then
-    while IFS= read -r sid; do
-      [ -z "$sid" ] && continue
-      line="$(printf '%s' "$named_json" | jq -r --arg s "$sid" '.[] | select(.session_id == $s)
-        | "  + joined: session=\(.session_id[0:8])"
-          + (if (.native_name // "") != "" then " name=\(.native_name)" else "" end)
-          + (if (.native_status // "") != "" then " [\(.native_status)]" else "" end)
-          + " host=\(.host) pid=\(.pid) cwd=\(.cwd) started=\(.started_at)"
-          + (if (.summary // "") != "" then "\n      doing: \(.summary)" else "" end)' 2>/dev/null)"
-      [ -z "$line" ] && line="  + joined: session=${sid:0:8}"
-      joined_block="${joined_block}${line}
-"
-    done <<< "$joined"
-  fi
-
-  left_block=""
-  if [ -n "$left" ]; then
-    while IFS= read -r sid; do
-      [ -z "$sid" ] && continue
-      left_block="${left_block}  - left:   session=${sid:0:8}
-"
-    done <<< "$left"
-  fi
-
-  current_count="$(printf '%s' "$others_json" | jq 'length' 2>/dev/null || printf 0)"
-  current_block=""
-  if [ "${current_count:-0}" -gt 0 ]; then
-    current_block="$(printf '%s' "$named_json" | jq -r '
-      map("    - session=\(.session_id[0:8])"
-          + (if (.native_name // "") != "" then " name=\(.native_name)" else "" end)
-          + (if (.native_status // "") != "" then " [\(.native_status)]" else "" end)
-          + " host=\(.host) pid=\(.pid) cwd=\(.cwd) hb=\(.last_heartbeat)"
-          + (if (.summary // "") != "" then "\n        doing: \(.summary)" else "" end)) | join("\n")
-    ' 2>/dev/null || true)"
-  fi
-
-  delta_block="multi-agent-watch UPDATE: registry changed for repo $repo_key
-${joined_block}${left_block}  now active: $current_count other session(s)"
-  [ -n "$current_block" ] && delta_block="${delta_block}
-${current_block}"
-  if printf '%s' "$named_json" | jq -e 'any(.[]; (.native_name // "") != "")' >/dev/null 2>&1; then
-    delta_block="${delta_block}
-  To coordinate with a sibling, message it with the SendMessage tool, addressed by its name=."
-  fi
+  delta_block="multi-agent-watch UPDATE: registry changed for repo $repo_key"  # if the jq below ever fails
+  eval "$(printf '%s' "$named_json" | jq -r --arg cur "$current_csv" --arg prev "$prev_csv" --arg repo "$repo_key" '
+    def ids: split(",") | map(select(. != "")) | unique;
+    def tag: "session=\(.session_id[0:8])"
+      + (if (.native_name // "") != "" then " name=\(.native_name)" else "" end)
+      + (if (.native_status // "") != "" then " [\(.native_status)]" else "" end)
+      + " host=\(.host) pid=\(.pid) cwd=\(.cwd)";
+    def doing($pad): if (.summary // "") != "" then "\n\($pad)doing: \(.summary)" else "" end;
+    . as $all
+    | (($cur | ids) - ($prev | ids)) as $joined
+    | (($prev | ids) - ($cur | ids)) as $left
+    | ([$joined[] as $s | $all[] | select(.session_id == $s) | "  + joined: \(tag) started=\(.started_at)\(doing("      "))\n"]
+       + [$left[] | "  - left:   session=\(.[0:8])\n"]
+       + ["  now active: \($all | length) other session(s)"]
+       + [$all[] | "\n    - \(tag) hb=\(.last_heartbeat)\(doing("        "))"]
+       + (if any($all[]; (.native_name // "") != "")
+          then ["\n  To coordinate with a sibling, message it with the SendMessage tool, addressed by its name=."] else [] end)
+      | add) as $text
+    | @sh "joined_count=\($joined | length) left_count=\($left | length) delta_block=\("multi-agent-watch UPDATE: registry changed for repo \($repo)\n" + $text)"
+  ' 2>/dev/null)"
 fi
 
 # --- assemble injected context ---

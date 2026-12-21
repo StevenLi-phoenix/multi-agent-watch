@@ -40,8 +40,10 @@ SessionStart hooks run in parallel and Claude Code waits for the slowest, so
 one `jq` per stage, never one per session or per file; fast path first, per-file
 fallback when jq cannot parse something; reuse `mw_tick` instead of forking `date`;
 desktop notifications are fire-and-forget (`mw_notify_desktop` backgrounds them).
-`monitor.sh` and `heartbeat.sh` run on every prompt / tool call and share the same
-lib functions, so they get the same savings.
+`monitor.sh` runs on every prompt and tool call, and Claude Code waits for it: its quiet path is
+`mw_scan` (one jq reads, merges and compares everything) and must not gain a fork. `mw_scan`
+returns 1 when purging is needed or a file is unparseable; the per-step functions take over.
+Fires above 100 ms are logged as `slow monitor` in `multi-agent-watch.log`.
 
 ## Architecture
 

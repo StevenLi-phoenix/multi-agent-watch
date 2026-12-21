@@ -155,7 +155,7 @@ mw_purge_orphan_inboxes() {
   now="$(mw_now_epoch)"
   shopt -s nullglob
   for d in "$MW_MESSAGES_DIR"/*/; do
-    sid="$(basename "$d")"
+    sid="${d%/}"; sid="${sid##*/}"
     [ -f "$MW_SESSIONS_DIR/$sid.json" ] && continue
     newest=0; cnt=0
     for f in "$d"*.json; do
@@ -199,26 +199,10 @@ mw_active_for_repo() {
   printf '%s' "$out"
 }
 
-# $5 (optional) is the repo key when the caller already computed it (saves a git fork).
-mw_write_session() {
-  local session_id="$1" cwd="$2" transcript="$3" source="$4" repo_key="${5:-}"
-  local file now now_epoch host user out tmp
-  local -a jqargs
-  [ -n "$repo_key" ] || repo_key="$(mw_repo_key "$cwd")"
-  file="$MW_SESSIONS_DIR/$session_id.json"
-  now="${MW_TICK_ISO:-$(mw_now)}"
-  now_epoch="${MW_TICK_EPOCH:-$(mw_now_epoch)}"
-  host="${HOSTNAME:-}"; host="${host%%.*}"
-  [ -n "$host" ] || host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)"
-  user="${USER:-}"
-  [ -n "$user" ] || user="$(id -un 2>/dev/null || echo unknown)"
-  jqargs=(--arg sid "$session_id" --arg cwd "$cwd" --arg key "$repo_key"
-          --argjson pid "$$" --argjson ppid "$PPID" --arg host "$host" --arg user "$user"
-          --arg tt "$transcript" --arg src "$source" --arg now "$now" --argjson now_epoch "$now_epoch")
-  # Merge onto the existing entry (read by the same jq) so fields written by other
-  # functions (summary, known_others_*, and anything added later) are preserved.
-  # Rebuild from {} only when there's no parseable prior entry.
-  local prog='(if type == "object" then . else {} end) as $b
+# jq: entry(old) = the refreshed session entry. Merges onto the existing one so fields written by
+# other functions (summary, known_others_*, and anything added later) are preserved; rebuilds
+# from {} only when there's no parseable prior entry. Args come from mw_entry_args.
+MW_JQ_ENTRY='def entry($old): (if ($old | type) == "object" then $old else {} end) as $b
     | $b + {
       session_id: $sid,
       cwd: $cwd,
@@ -232,15 +216,75 @@ mw_write_session() {
       started_at: (($b.started_at // "") | tostring | if . == "" then $now else . end),
       last_heartbeat: $now,
       last_heartbeat_epoch: $now_epoch
-    }'
-  if [ -s "$file" ] && out="$(jq "${jqargs[@]}" "$prog" "$file" 2>/dev/null)" && [ -n "$out" ]; then :
-  else out="$(printf '{}' | jq "${jqargs[@]}" "$prog" 2>/dev/null)" || out=""
+    };'
+
+# Fill MW_ENTRY_ARGS with the jq arguments entry() needs. $1 sid $2 cwd $3 transcript $4 source $5 repo key
+mw_entry_args() {
+  local now now_epoch host user
+  now="${MW_TICK_ISO:-$(mw_now)}"
+  now_epoch="${MW_TICK_EPOCH:-$(mw_now_epoch)}"
+  host="${HOSTNAME:-}"; host="${host%%.*}"
+  [ -n "$host" ] || host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo unknown)"
+  user="${USER:-}"
+  [ -n "$user" ] || user="$(id -un 2>/dev/null || echo unknown)"
+  MW_ENTRY_ARGS=(--arg sid "$1" --arg cwd "$2" --arg key "$5"
+          --argjson pid "$$" --argjson ppid "$PPID" --arg host "$host" --arg user "$user"
+          --arg tt "$3" --arg src "$4" --arg now "$now" --argjson now_epoch "$now_epoch")
+}
+
+# Replace a session file with $2 (atomic: tmp + rename).
+mw_put_entry() {
+  local tmp="$1.tmp.$$.${RANDOM:-0}"
+  if printf '%s\n' "$2" > "$tmp" 2>/dev/null && mv -f "$tmp" "$1" 2>/dev/null; then return 0; fi
+  rm -f "$tmp" 2>/dev/null || true
+  return 1
+}
+
+# Everything monitor.sh does on a quiet fire, in ONE jq over all session files: refresh our entry
+# (written here), list the other sessions of the repo, compare them with the reported baseline.
+# $1 sid $2 cwd $3 transcript $4 source $5 repo key $6 start (epoch, fractional; for MW_ELAPSED_MS)
+# Sets MW_OTHERS_JSON MW_CURRENT_CSV MW_PREV_CSV MW_ELAPSED_MS. When the roster changed, the new
+# baseline is part of the entry it writes.
+# rc 1 = nothing was done and the caller must take the per-step path: some file is unparseable, or
+# an entry is stale or has no heartbeat, so purging has to run between the refresh and the listing.
+mw_scan() {
+  local file="$MW_SESSIONS_DIR/$1.json" files out new=""
+  local -a MW_ENTRY_ARGS
+  shopt -s nullglob
+  files=("$MW_SESSIONS_DIR"/*.json)
+  shopt -u nullglob
+  [ "${#files[@]}" -gt 0 ] || return 1
+  mw_entry_args "$1" "$2" "$3" "$4" "$5"
+  out="$(jq -nr "${MW_ENTRY_ARGS[@]}" --arg own "$file" --argjson stale "$((MW_TICK_EPOCH - MW_STALE_SEC))" --argjson t0 "$6" "$MW_JQ_ENTRY"'
+    [inputs | {f: input_filename, e: .}] as $all
+    | [$all[] | select(.f != $own) | .e] as $rest
+    | if any($rest[]; (.last_heartbeat_epoch | type) != "number" or .last_heartbeat_epoch < $stale)
+      then error("purge needed") else . end
+    | (first($all[] | select(.f == $own) | .e) // {}) as $old
+    | [$rest[] | select(.repo_key == $key and .session_id != $sid)] as $others
+    | ($others | map(.session_id) | sort | join(",")) as $cur
+    | (($old | objects | .known_others_csv) // "") as $prev
+    | (entry($old) + (if $cur == $prev then {} else {known_others_csv: $cur, known_others_at: $now} end)) as $new
+    | @sh "new=\($new | tojson) MW_OTHERS_JSON=\($others | tojson) MW_CURRENT_CSV=\($cur) MW_PREV_CSV=\($prev) MW_ELAPSED_MS=\((now - $t0) * 1000 | floor)"
+    ' "${files[@]}" 2>/dev/null)" || return 1
+  eval "$out"
+  [ -n "$new" ] || return 1
+  mw_put_entry "$file" "$new"
+}
+
+# $5 (optional) is the repo key when the caller already computed it (saves a git fork).
+mw_write_session() {
+  local session_id="$1" cwd="$2" transcript="$3" source="$4" repo_key="${5:-}"
+  local file out
+  local -a MW_ENTRY_ARGS
+  [ -n "$repo_key" ] || repo_key="$(mw_repo_key "$cwd")"
+  file="$MW_SESSIONS_DIR/$session_id.json"
+  mw_entry_args "$session_id" "$cwd" "$transcript" "$source" "$repo_key"
+  local prog="$MW_JQ_ENTRY entry(.)"
+  if [ -s "$file" ] && out="$(jq "${MW_ENTRY_ARGS[@]}" "$prog" "$file" 2>/dev/null)" && [ -n "$out" ]; then :
+  else out="$(printf '{}' | jq "${MW_ENTRY_ARGS[@]}" "$prog" 2>/dev/null)" || out=""
   fi
-  [ -n "$out" ] || return 0
-  tmp="$file.tmp.$$.${RANDOM:-0}"
-  if printf '%s\n' "$out" > "$tmp" 2>/dev/null && mv -f "$tmp" "$file" 2>/dev/null; then :
-  else rm -f "$tmp" 2>/dev/null || true
-  fi
+  [ -n "$out" ] && mw_put_entry "$file" "$out"
   return 0
 }
 

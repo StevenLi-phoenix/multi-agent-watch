@@ -352,6 +352,30 @@ printf 'not json' > "$MW_CC_SESSIONS_DIR/7002.json"
 fallback="$(jq -s '.' "$MW_SESSIONS_DIR"/st-1.json "$MW_SESSIONS_DIR"/st-2.json | mw_add_native_names)"
 ok "fallback path: corrupt sibling file does not drop the busy status" '[ "$(printf "%s" "$fallback" | jq -r ".[] | select(.session_id==\"st-1\") | .native_status")" = busy ]'
 
+echo "== monitor: quiet path (mw_scan) and its fallback =="
+rm -rf "$MW_SESSIONS_DIR"/* "$MW_MESSAGES_DIR"/* "$MW_CC_SESSIONS_DIR"/*
+mon() { printf '{"session_id":"q-self","cwd":"%s","hook_event_name":"PostToolUse"}' "$1" | bash "$HERE/../hooks/monitor.sh" 2>/dev/null; }
+field() { jq -r ".$2" "$MW_SESSIONS_DIR/$1.json"; }
+mw_write_session "q-peer" "/repo/q" "" m
+mw_write_session "q-self" "/repo/q" "" m; mw_set_summary q-self "keep me"
+ok "scan: join reported"                'mon /repo/q | grep -q "+ joined: session=q-peer"'
+ok "scan: baseline saved with the entry" '[ "$(field q-self known_others_csv)" = q-peer ] && [ "$(field q-self known_others_at)" != null ]'
+ok "scan: other fields survive"         '[ "$(field q-self summary)" = "keep me" ]'
+ok "scan: quiet afterwards"             '[ -z "$(mon /repo/q)" ]'
+jq '.last_heartbeat_epoch = 1' "$MW_SESSIONS_DIR/q-self.json" | mw_atomic_write "$MW_SESSIONS_DIR/q-self.json"
+mon /repo/q >/dev/null
+ok "scan: own stale heartbeat refreshed" '[ "$(field q-self last_heartbeat_epoch)" -gt 1 ]'
+real="$(cd "$TMP" && pwd -P)"; (cd "$real" && mon "$real" >/dev/null)
+ok "scan: repo key has no trailing newline (cwd = process cwd)" '[ "$(field q-self repo_key | wc -l | tr -d " ")" = 1 ] && [ "$(field q-self repo_key)" = "$real" ]'
+mon /repo/q >/dev/null
+printf '{bad' > "$MW_SESSIONS_DIR/q-bad.json"
+ok "fallback: corrupt sibling, still quiet" '[ -z "$(mon /repo/q)" ] && [ -e "$MW_SESSIONS_DIR/q-bad.json" ]'
+rm -f "$MW_SESSIONS_DIR/q-bad.json"
+mw_add_watch q-self q-peer
+jq '.last_heartbeat_epoch = 1' "$MW_SESSIONS_DIR/q-peer.json" | mw_atomic_write "$MW_SESSIONS_DIR/q-peer.json"
+out="$(mon /repo/q)"
+ok "fallback: stale peer purged, reported and pinged in one fire" '[ ! -e "$MW_SESSIONS_DIR/q-peer.json" ] && printf "%s" "$out" | grep -q -- "- left:   session=q-peer" && printf "%s" "$out" | grep -q "watched session q-peer ended"'
+
 echo "----------------------------------------"
 echo "$pass passed, $fail failed"
 rm -rf "$TMP"
