@@ -40,8 +40,10 @@ SessionStart hooks run in parallel and Claude Code waits for the slowest, so
 one `jq` per stage, never one per session or per file; fast path first, per-file
 fallback when jq cannot parse something; reuse `mw_tick` instead of forking `date`;
 desktop notifications are fire-and-forget (`mw_notify_desktop` backgrounds them).
-`monitor.sh` and `heartbeat.sh` run on every prompt / tool call and share the same
-lib functions, so they get the same savings.
+`monitor.sh` runs on every prompt and tool call, and Claude Code waits for it: its quiet path is
+`mw_scan` (one jq reads, merges and compares everything) and must not gain a fork. `mw_scan`
+returns 1 when purging is needed or a file is unparseable; the per-step functions take over.
+Fires above 100 ms are logged as `slow monitor` in `multi-agent-watch.log`.
 
 ## Architecture
 
@@ -67,7 +69,7 @@ lib functions, so they get the same savings.
 
 `session_id, cwd, repo_key, pid, ppid, host, user, transcript_path, source,
 started_at, last_heartbeat, last_heartbeat_epoch, known_others_csv,
-known_others_at, summary, summary_at, watchers[]`.
+known_others_at, summary, summary_at, watchers[], alive_checked_epoch`.
 
 ## Invariants — don't regress these
 
@@ -80,6 +82,11 @@ known_others_at, summary, summary_at, watchers[]`.
   this was the v0.2.1 bug.
 - **Purge is conservative.** `mw_purge_stale` deletes an unparseable file only if
   it's also OLD on disk (mtime), never a fresh mid-write one.
+  A heartbeat-stale entry is kept while `mw_session_alive` proves its claude
+  process (ppid, same host, matching sessionId in `$MW_CC_SESSIONS_DIR/<ppid>.json`)
+  is alive, up to `MW_ALIVE_MAX_SEC`; idle sessions send no heartbeat. The check is
+  stored as `alive_checked_epoch`, which `mw_scan` accepts as freshness; without it one
+  idle sibling would put every monitor fire on the slow path.
 - **Summaries are generated on read only.** The only caller is `/mw-status` →
   `mw_refresh_summaries` (parallel, one `mw_generate_summary` per session). Do not
   add a Stop/monitor trigger. The per-Stop `claude -p` burned tokens on every
