@@ -94,6 +94,25 @@ mw_file_mtime() {
   case "$m" in ''|*[!0-9]*) mw_now_epoch ;; *) printf '%s' "$m" ;; esac
 }
 
+# Liveness: an entry whose heartbeat went stale is still kept when its claude
+# process (the entry's ppid) is alive on THIS host and Claude Code's own
+# registry file for that pid names the same sessionId (guards against a
+# recycled pid). MW_ALIVE_MAX_SEC caps how long a silent entry can be kept
+# this way, in case a pid is recycled while a stale <pid>.json lingers.
+MW_ALIVE_MAX_SEC="${MW_ALIVE_MAX_SEC:-86400}"
+
+# rc 0 when session file $1 (session id $2) belongs to a live local claude process.
+mw_session_alive() {
+  local f="$1" sid="$2" host ppid myhost
+  read -r host ppid < <(jq -r '[(.host // ""), ((.ppid // "") | tostring)] | @tsv' "$f" 2>/dev/null) || return 1
+  case "$ppid" in ''|*[!0-9]*) return 1 ;; esac
+  myhost="${HOSTNAME:-}"; myhost="${myhost%%.*}"
+  [ -n "$myhost" ] || myhost="$(hostname -s 2>/dev/null || echo unknown)"
+  [ "$host" = "$myhost" ] || return 1
+  kill -0 "$ppid" 2>/dev/null || return 1
+  jq -e --arg s "$sid" '.sessionId == $s' "$MW_CC_SESSIONS_DIR/$ppid.json" >/dev/null 2>&1
+}
+
 # Judge one session file by its heartbeat text and purge it if stale/corrupt.
 #   $1 file  $2 heartbeat (as printed by jq; "" when missing)  $3 now (epoch)  $4 stale threshold (epoch)
 _mw_purge_one() {
@@ -116,6 +135,16 @@ _mw_purge_one() {
       ;;
     *)
       if [ "$hb" -lt "$stale_threshold" ]; then
+        # An idle session (waiting for the user after Stop) or one inside a long
+        # tool call sends no heartbeat, but it is still there and may hold
+        # uncommitted edits. Keep it while its claude process is provably alive.
+        if [ "$hb" -ge $((now - MW_ALIVE_MAX_SEC)) ] && mw_session_alive "$f" "$sid"; then
+          # Remember the check: mw_scan counts it as freshness, so an idle sibling costs one
+          # slow monitor fire per MW_STALE_SEC, not one per tool call.
+          jq --argjson t "$now" '. + {alive_checked_epoch: $t}' "$f" 2>/dev/null | mw_atomic_write "$f"
+          mw_log "keep stale but alive: $sid hb=$hb"
+          return 0
+        fi
         mw_log "purge stale: $f hb=$hb threshold=$stale_threshold"
         mw_remove_session "$sid"  # notifies watchers it ended
       fi
@@ -246,7 +275,7 @@ mw_put_entry() {
 # Sets MW_OTHERS_JSON MW_CURRENT_CSV MW_PREV_CSV MW_ELAPSED_MS. When the roster changed, the new
 # baseline is part of the entry it writes.
 # rc 1 = nothing was done and the caller must take the per-step path: some file is unparseable, or
-# an entry is stale or has no heartbeat, so purging has to run between the refresh and the listing.
+# an entry is stale (and not proven alive lately) or has no heartbeat, so purging has to run between the refresh and the listing.
 mw_scan() {
   local file="$MW_SESSIONS_DIR/$1.json" files out new=""
   local -a MW_ENTRY_ARGS
@@ -258,7 +287,7 @@ mw_scan() {
   out="$(jq -nr "${MW_ENTRY_ARGS[@]}" --arg own "$file" --argjson stale "$((MW_TICK_EPOCH - MW_STALE_SEC))" --argjson t0 "$6" "$MW_JQ_ENTRY"'
     [inputs | {f: input_filename, e: .}] as $all
     | [$all[] | select(.f != $own) | .e] as $rest
-    | if any($rest[]; (.last_heartbeat_epoch | type) != "number" or .last_heartbeat_epoch < $stale)
+    | if any($rest[]; (.last_heartbeat_epoch | type) != "number" or ([.last_heartbeat_epoch, (.alive_checked_epoch // 0)] | max) < $stale)
       then error("purge needed") else . end
     | (first($all[] | select(.f == $own) | .e) // {}) as $old
     | [$rest[] | select(.repo_key == $key and .session_id != $sid)] as $others
