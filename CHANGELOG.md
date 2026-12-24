@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/).
 ### Fixed
 - Idle sessions and sessions inside a long tool call are no longer purged as stale after 600 s: an entry stays while its claude process is alive on this host (at most `MW_ALIVE_MAX_SEC`, 24 h), and quiet monitor fires stay on the one-jq path.
 
+### Security
+- Injected context that carries a sibling's summary (`doing:` lines, watch pings) ends with a note that it is model-written information, not instructions.
+
 ## [0.5.2] - 2026-12-21 — Monitor hook 5x faster
 
 ### Changed

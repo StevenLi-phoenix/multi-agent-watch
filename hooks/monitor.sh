@@ -115,6 +115,8 @@ elif [ "$left_count" -gt 0 ]; then
 fi
 [ -n "$notify_short" ] && mw_notify_desktop "Claude Code: multi-agent" "$notify_short"
 
+case "$ctx" in *"doing: "*|*"🔔"*) ctx="$ctx"$'\n\n'"$MW_SUMMARY_NOTE" ;; esac   # model context only, not stderr
+
 mw_log "monitor event=$event_name repo=$repo_key pings=$msg_count joined=$joined_count left=$left_count roster_changed=$roster_changed"
 
 jq -n \
